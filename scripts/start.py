@@ -38,14 +38,36 @@ def _python() -> str:
         return sys.executable
     except ImportError:
         pass
-    # 回退：WorkBuddy 自带 3.13（requirements.txt 依赖装在这里）
-    for cand in (
-        Path.home() / ".workbuddy" / "binaries" / "python" / "versions"
-        / "3.13.12" / "python.exe",
-    ):
-        if cand.exists():
-            return str(cand)
+    # 回退：WorkBuddy 自带 3.13（requirements.txt 依赖装在这里）。
+    # 这是 Windows 本机的约定路径，非 Windows 上不存在，也不该去猜。
+    if os.name == "nt":
+        for cand in (
+            Path.home() / ".workbuddy" / "binaries" / "python" / "versions"
+            / "3.13.12" / "python.exe",
+        ):
+            if cand.exists():
+                return str(cand)
     return sys.executable
+
+
+def _spawn_kwargs(platform: str | None = None) -> dict:
+    """返回让服务脱离当前会话常驻的 Popen 参数（按平台区分）。
+
+    Windows：DETACHED_PROCESS 让子进程脱离当前会话，父进程（本脚本/双击的
+    cmd）退出后仍常驻；CREATE_NEW_PROCESS_GROUP 避免 Ctrl+C 连带到服务。
+    POSIX（Linux/macOS）：没有 creationflags，传了会直接报错；等价做法是
+    start_new_session=True（setsid），子进程自成会话与进程组，终端关闭或
+    Ctrl+C 都不会连带到它。
+
+    常量用 getattr 兜底取值：subprocess.DETACHED_PROCESS 只在 Windows 的
+    CPython 上存在，在 Linux 上直接引用会 AttributeError——这正是旧实现
+    在 Linux 上一键启动即崩的原因。兜底值即 Win32 的原始常量。
+    """
+    if (os.name if platform is None else platform) == "nt":
+        flags = (getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+        return {"creationflags": flags}
+    return {"start_new_session": True}
 
 
 def _port_in_use(port: int) -> bool:
@@ -97,18 +119,18 @@ def main() -> int:
     # （手动 `python -m uvicorn ...` 不受影响：hub/db.py 连接时会自建该目录。）
     (ROOT / "data").mkdir(parents=True, exist_ok=True)
     log = open(LOG_FILE, "a", encoding="utf-8")
-    # DETACHED_PROCESS 让子进程真正脱离当前会话，父进程（本脚本/双击的 cmd）退出后仍常驻。
-    # 配合 CREATE_NEW_PROCESS_GROUP 避免 Ctrl+C 连带到服务。
-    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     proc = subprocess.Popen(
         [_python(), "-m", "uvicorn", "hub.api:app",
          "--host", "127.0.0.1", "--port", str(args.port),
          "--no-access-log"],
         cwd=str(ROOT), env=env,
+        stdin=subprocess.DEVNULL,
         stdout=log, stderr=subprocess.STDOUT,
-        creationflags=flags,
         close_fds=True,
+        **_spawn_kwargs(),
     )
+    # 子进程已 dup 了日志 fd，父进程这份可以关掉，避免句柄泄漏。
+    log.close()
 
     # 等一小段确认起来了（失败则马上返回非 0）
     for _ in range(20):
